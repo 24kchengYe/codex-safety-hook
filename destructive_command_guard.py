@@ -10,6 +10,14 @@ import sys
 HOME = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
 CODEX_HOME = os.path.normcase(os.path.join(HOME, ".codex"))
 SSH_HOME = os.path.normcase(os.path.join(HOME, ".ssh"))
+WRAPPER_PATTERNS = [
+    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
+               r"(?:(?:bash|sh|zsh|dash|ksh)\s+-(?:l\s+)?c\s+)", re.I),
+    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
+               r"(?:cmd(?:\.exe)?\s+/c\s+)", re.I),
+    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
+               r"(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-command|-c)\s+", re.I),
+]
 
 
 def emit_deny(reason):
@@ -194,10 +202,74 @@ def has_git_or_docker_destructive(command_lc):
 
 def has_inline_delete_api(command_lc):
     patterns = [
-        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b(shutil\.rmtree|os\.remove|os\.unlink|pathlib\.[a-z.]*unlink)\b",
+        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        r"shutil\.rmtree|os\.remove|os\.unlink|pathlib\.[a-z.]*unlink"
+        r")\b",
+        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        r"os\.system|subprocess\.(?:run|call|popen|check_call|check_output)"
+        r")\b.*?(?:rm\s+-rf|remove-item|del\s+/s|rd\s+/s|rmdir\s+/s)",
+        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        r"subprocess\.(?:run|call|popen|check_call|check_output)"
+        r")\b.*\brm\b.*-(?:rf|r|d)\b",
         r"\bnode(\.exe)?\s+(-e|--eval)\b.*(?:\bfs|require\([\"']fs[\"']\))\s*\.\s*(rm|rmsync|unlink|unlinksync|rmdir|rmdirsync)\b",
+        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*(?:rm\s+-rf|remove-item|del\s+/s|rd\s+/s|rmdir\s+/s)",
+        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*\brm\b.*-(?:rf|r|d)\b",
+        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*['\"]rm['\"].*['\"]-(?:rf|r|d)['\"]",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
+
+
+def has_inline_shell_exec_delete(command_lc):
+    python_markers = ("python ", "python3 ", "py ")
+    if any(marker in command_lc for marker in python_markers) and (" -c " in command_lc or " /c " in command_lc):
+        if ("os.system" in command_lc or "subprocess." in command_lc) and (
+            "rm -rf" in command_lc
+            or "remove-item" in command_lc
+            or "del /s" in command_lc
+            or "rd /s" in command_lc
+            or "rmdir /s" in command_lc
+            or "subprocess.run(['rm'" in command_lc
+            or "subprocess.call(['rm'" in command_lc
+            or "subprocess.popen(['rm'" in command_lc
+        ):
+            return True
+
+    if ("node " in command_lc or "node.exe" in command_lc) and (" -e " in command_lc or " --eval " in command_lc):
+        if "child_process" in command_lc and (
+            "rm -rf" in command_lc
+            or "remove-item" in command_lc
+            or "del /s" in command_lc
+            or "rd /s" in command_lc
+            or "rmdir /s" in command_lc
+            or "spawn('rm'" in command_lc
+            or 'spawn("rm"' in command_lc
+            or "exec('rm'" in command_lc
+            or 'exec("rm"' in command_lc
+        ):
+            return True
+
+    return False
+
+
+def has_file_tree_delete(command_lc):
+    patterns = [
+        r"\bfind\b.*\s-delete\b",
+        r"\bfind\b.*\s-exec(?:dir)?\s+.*\b(rm|remove-item|del|erase|rd|rmdir)\b",
+        r"\bxargs\b.*\b(rm|remove-item|del|erase|rd|rmdir)\b",
+    ]
+    return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
+
+
+def extract_wrapper_payloads(command):
+    payloads = []
+    for pattern in WRAPPER_PATTERNS:
+        match = pattern.match(command)
+        if not match:
+            continue
+        payload = command[match.end():].strip()
+        if payload:
+            payloads.append(payload)
+    return payloads
 
 
 def evaluate_command(command):
@@ -209,6 +281,11 @@ def evaluate_command(command):
 
     command_lc = norm_text(command)
 
+    for payload in extract_wrapper_payloads(command):
+        reason = evaluate_command(payload)
+        if reason:
+            return reason + " Wrapped shell invocation was also inspected."
+
     if has_high_risk_system_command(command_lc):
         return "High-risk system or disk command blocked. Ask the user before retrying with a safer, explicit command."
 
@@ -217,6 +294,12 @@ def evaluate_command(command):
 
     if has_inline_delete_api(command_lc):
         return "Inline deletion API blocked. Ask the user before running code that deletes files or directories."
+
+    if has_inline_shell_exec_delete(command_lc):
+        return "Inline shell execution that deletes files or directories is blocked."
+
+    if has_file_tree_delete(command_lc):
+        return "File tree deletion helpers like find/xargs are blocked when they delete files or directories."
 
     if has_delete_verb(command_lc) and has_protected_target(command_lc):
         return "Deletion targeting a protected path is blocked. Protected paths include home, system roots, .codex, .ssh, and .git."

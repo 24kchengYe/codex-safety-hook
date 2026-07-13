@@ -53,6 +53,16 @@ class GuardTests(unittest.TestCase):
         self.assert_denied("rmdir empty-directory")
         self.assert_denied("python3 -c \"import shutil; shutil.rmtree('/tmp/example')\"")
         self.assert_denied("node -e \"require('fs').rmSync('/tmp/example', {recursive:true})\"")
+        self.assert_denied("bash -lc \"rm -rf /tmp/example\"")
+        self.assert_denied("sudo bash -lc \"rm -rf /tmp/example\"")
+        self.assert_denied("FOO=1 bash -lc \"rm -rf /tmp/example\"")
+        self.assert_denied("sh -c 'rm -rf /tmp/example'")
+        self.assert_denied("python3 -c \"import os; os.system('rm -rf /tmp/example')\"")
+        self.assert_denied("python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '/tmp/example'])\"")
+        self.assert_denied("node -e \"require('child_process').spawn('rm', ['-rf', '/tmp/example'])\"")
+        self.assert_denied("find . -type f -delete")
+        self.assert_denied("find . -type f -exec rm -f {} +")
+        self.assert_denied("xargs rm -rf")
 
     def test_destructive_git_and_docker_cleanup_are_denied(self):
         self.assert_denied("git reset --hard HEAD~1")

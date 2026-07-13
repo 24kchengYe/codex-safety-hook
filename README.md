@@ -9,10 +9,12 @@
 默认拦截：
 
 - 递归、目录、通配符和批量删除；
+- 常见包装壳命令中的删除，如 `bash -lc`、`sh -c`、`powershell -Command`、`cmd /c`；
+- `find -delete`、`find -exec rm ...` 和 `xargs rm ...` 这类文件树删除入口；
+- Python/Node 内联删除 API，以及 `os.system` / `subprocess` / `child_process` 这类间接执行删除；
 - 用户目录、`.codex`、`.ssh`、`.git`、磁盘根目录与系统目录内的删除；
 - `format`、`Format-Volume`、`diskutil eraseDisk`、`mkfs`、`dd` 等磁盘操作；
 - `git reset --hard`、`git clean -fdx` 和 Docker prune；
-- Python/Node 内联删除 API。
 
 默认放行：
 
