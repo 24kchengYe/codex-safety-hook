@@ -47,6 +47,37 @@ class GuardTests(unittest.TestCase):
              patch.object(guard, "CODEX_HOME", r"C:\Users\ASUS\.codex"), \
              patch.object(guard, "SSH_HOME", r"C:\Users\ASUS\.ssh"):
             self.assert_denied(r"Remove-Item C:\Users\ASUS\.codex\config.toml")
+            self.assert_denied(r'cmd /c "del C:\Users\ASUS\.codex\config.toml"')
+            self.assert_denied(
+                r'powershell -NoProfile -Command "Remove-Item C:\Users\ASUS\.codex\config.toml"'
+            )
+            self.assert_denied(
+                r'powershell -Command "& { Remove-Item C:\Users\ASUS\.codex\config.toml }"'
+            )
+
+    def test_wrapped_commands_are_unquoted_and_inspected(self):
+        with patch.object(guard, "HOME", "/Users/alice"), \
+             patch.object(guard, "CODEX_HOME", "/Users/alice/.codex"), \
+             patch.object(guard, "SSH_HOME", "/Users/alice/.ssh"):
+            self.assert_denied('bash -lc "rm /Users/alice/Documents/data.txt"')
+            self.assert_denied('bash -c "rm /Users/alice/.codex/config.toml"')
+            self.assert_denied("sh -c 'rm /Users/alice/.ssh/config'")
+            self.assert_denied('  bash -lc "rm /Users/alice/Documents/data.txt"')
+            self.assert_denied('bash -lc "rmdir /Users/alice/project"')
+
+    def test_wrapped_disk_formatting_is_denied(self):
+        self.assert_denied('bash -lc "format C:"')
+        self.assert_denied('cmd /c "format C:"')
+        self.assert_denied('powershell -NoProfile -Command "format C:"')
+
+    def test_printing_or_logging_dangerous_text_is_allowed(self):
+        self.assert_allowed("echo rm -rf")
+        self.assert_allowed('bash -lc "echo rm -rf"')
+        self.assert_allowed("sh -c \"printf 'rm -rf'\"")
+        self.assert_allowed("python3 -c \"print('rm -rf')\"")
+        self.assert_allowed("node -e \"console.log('rm -rf')\"")
+        self.assert_allowed("echo git reset --hard")
+        self.assert_allowed("echo find . -delete")
 
     def test_recursive_directory_and_inline_deletion_are_denied(self):
         self.assert_denied("sudo rm -rf /tmp/example")

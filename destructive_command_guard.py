@@ -10,13 +10,26 @@ import sys
 HOME = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
 CODEX_HOME = os.path.normcase(os.path.join(HOME, ".codex"))
 SSH_HOME = os.path.normcase(os.path.join(HOME, ".ssh"))
+COMMAND_START = r"(?:^|[;&|]\s*)"
+ENV_ASSIGNMENT = r"(?:[\w.-]+=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s+)"
+EXEC_PREFIX = rf"(?:(?:sudo|command|nohup)\s+)*(?:{ENV_ASSIGNMENT})*"
 WRAPPER_PATTERNS = [
-    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
-               r"(?:(?:bash|sh|zsh|dash|ksh)\s+-(?:l\s+)?c\s+)", re.I),
-    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
-               r"(?:cmd(?:\.exe)?\s+/c\s+)", re.I),
-    re.compile(r"^(?:(?:sudo|command|nohup)\s+)*(?:(?:[\w.-]+=[^;&|]+\s+)*)"
-               r"(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-command|-c)\s+", re.I),
+    re.compile(
+        rf"^{EXEC_PREFIX}(?:bash|sh|zsh|dash|ksh)\s+"
+        r"(?:--command|-[a-z]*c[a-z]*)\s+",
+        re.I,
+    ),
+    re.compile(
+        rf"^{EXEC_PREFIX}cmd(?:\.exe)?\s+(?:(?:/d|/s)\s+)*/c\s+",
+        re.I,
+    ),
+    re.compile(
+        rf"^{EXEC_PREFIX}(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+"
+        r"(?:(?:-(?:noprofile|noninteractive|nologo))\s+|"
+        r"(?:-(?:executionpolicy|ep)\s+\S+\s+))*"
+        r"(?:-command|-c)\s+",
+        re.I,
+    ),
 ]
 
 
@@ -71,31 +84,28 @@ def is_search_only(command):
 
 
 def has_delete_verb(command_lc):
-    start = r"(^|[;&|]\s*)"
-    wrappers = r"(?:(?:sudo|command|nohup)\s+)*"
+    prefix = COMMAND_START + EXEC_PREFIX + r"(?:&\s*)?"
     patterns = [
-        start + wrappers + r"(?:&\s*)?(rm|remove-item|ri|del|erase|rd|rmdir)\b",
-        start + r"cmd(\.exe)?\s+/c\s+(del|rd|rmdir)\b",
-        start + r"powershell(\.exe)?\b.*\b(remove-item|ri|del|erase|rm)\b",
-        start + r"pwsh(\.exe)?\b.*\b(remove-item|ri|del|erase|rm)\b",
+        prefix + r"(rm|remove-item|ri|del|erase|rd|rmdir)\b",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
 def has_directory_delete_verb(command_lc):
+    prefix = COMMAND_START + EXEC_PREFIX + r"(?:&\s*)?"
     patterns = [
-        r"(^|[;&|]\s*)(?:(?:sudo|command|nohup)\s+)*(rd|rmdir)\b",
-        r"\brm\b(?=.*\s-(?:[a-z]*d[a-z]*|-[^\s]*dir))",
+        prefix + r"(rd|rmdir)\b",
+        prefix + r"rm\b(?=[^;&|]*\s-(?:[a-z]*d[a-z]*|-[^\s]*dir)\b)",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
 def has_recursive_delete(command_lc):
+    prefix = COMMAND_START + EXEC_PREFIX + r"(?:&\s*)?"
     patterns = [
-        r"\brm\s+-(?:[a-z]*r[a-z]*|-[^\s]*recursive)",
-        r"\b(remove-item|ri|rm|del|erase)\b(?=.*\s-(recurse|r)\b)",
-        r"\b(rd|rmdir|del)\b(?=.*\s/s\b)",
-        r"\bcmd(\.exe)?\s+/c\s+(rd|rmdir|del)\b(?=.*\s/s\b)",
+        prefix + r"rm\s+-(?:[a-z]*r[a-z]*|-[^\s]*recursive)\b",
+        prefix + r"(remove-item|ri|rm|del|erase)\b(?=[^;&|]*\s-(recurse|r)\b)",
+        prefix + r"(rd|rmdir|del)\b(?=[^;&|]*\s/s\b)",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
@@ -190,38 +200,45 @@ def has_high_risk_system_command(command_lc):
 
 
 def has_git_or_docker_destructive(command_lc):
+    prefix = COMMAND_START + EXEC_PREFIX
     patterns = [
-        r"\bgit\s+reset\b(?=.*--hard)",
-        r"\bgit\s+clean\b(?=.*-[a-z]*f)(?=.*-[a-z]*(d|x))",
-        r"\bdocker\s+system\s+prune\b",
-        r"\bdocker\s+(volume|container|image|builder)\s+prune\b",
-        r"\bdocker\b.*\bprune\b.*--volumes\b",
+        prefix + r"git\s+reset\b(?=[^;&|]*--hard)",
+        prefix + r"git\s+clean\b(?=[^;&|]*-[a-z]*f)(?=[^;&|]*-[a-z]*(d|x))",
+        prefix + r"docker\s+system\s+prune\b",
+        prefix + r"docker\s+(volume|container|image|builder)\s+prune\b",
+        prefix + r"docker\b(?=[^;&|]*\bprune\b)(?=[^;&|]*--volumes\b)",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
 def has_inline_delete_api(command_lc):
+    prefix = COMMAND_START + EXEC_PREFIX
     patterns = [
-        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        prefix + r"(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
         r"shutil\.rmtree|os\.remove|os\.unlink|pathlib\.[a-z.]*unlink"
         r")\b",
-        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        prefix + r"(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
         r"os\.system|subprocess\.(?:run|call|popen|check_call|check_output)"
         r")\b.*?(?:rm\s+-rf|remove-item|del\s+/s|rd\s+/s|rmdir\s+/s)",
-        r"\b(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
+        prefix + r"(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(-c|/c)\b.*\b("
         r"subprocess\.(?:run|call|popen|check_call|check_output)"
         r")\b.*\brm\b.*-(?:rf|r|d)\b",
-        r"\bnode(\.exe)?\s+(-e|--eval)\b.*(?:\bfs|require\([\"']fs[\"']\))\s*\.\s*(rm|rmsync|unlink|unlinksync|rmdir|rmdirsync)\b",
-        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*(?:rm\s+-rf|remove-item|del\s+/s|rd\s+/s|rmdir\s+/s)",
-        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*\brm\b.*-(?:rf|r|d)\b",
-        r"\bnode(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*['\"]rm['\"].*['\"]-(?:rf|r|d)['\"]",
+        prefix + r"node(\.exe)?\s+(-e|--eval)\b.*(?:\bfs|require\([\"']fs[\"']\))\s*\.\s*(rm|rmsync|unlink|unlinksync|rmdir|rmdirsync)\b",
+        prefix + r"node(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*(?:rm\s+-rf|remove-item|del\s+/s|rd\s+/s|rmdir\s+/s)",
+        prefix + r"node(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*\brm\b.*-(?:rf|r|d)\b",
+        prefix + r"node(\.exe)?\s+(-e|--eval)\b.*\b(child_process\.(?:exec|execsync|spawn|spawnsync))\b.*['\"]rm['\"].*['\"]-(?:rf|r|d)['\"]",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
 def has_inline_shell_exec_delete(command_lc):
-    python_markers = ("python ", "python3 ", "py ")
-    if any(marker in command_lc for marker in python_markers) and (" -c " in command_lc or " /c " in command_lc):
+    python_command = re.search(
+        COMMAND_START + EXEC_PREFIX
+        + r"(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+(?:-c|/c)\b",
+        command_lc,
+        re.I,
+    )
+    if python_command:
         if ("os.system" in command_lc or "subprocess." in command_lc) and (
             "rm -rf" in command_lc
             or "remove-item" in command_lc
@@ -234,7 +251,12 @@ def has_inline_shell_exec_delete(command_lc):
         ):
             return True
 
-    if ("node " in command_lc or "node.exe" in command_lc) and (" -e " in command_lc or " --eval " in command_lc):
+    node_command = re.search(
+        COMMAND_START + EXEC_PREFIX + r"node(?:\.exe)?\s+(?:-e|--eval)\b",
+        command_lc,
+        re.I,
+    )
+    if node_command:
         if "child_process" in command_lc and (
             "rm -rf" in command_lc
             or "remove-item" in command_lc
@@ -252,21 +274,31 @@ def has_inline_shell_exec_delete(command_lc):
 
 
 def has_file_tree_delete(command_lc):
+    prefix = COMMAND_START + EXEC_PREFIX
     patterns = [
-        r"\bfind\b.*\s-delete\b",
-        r"\bfind\b.*\s-exec(?:dir)?\s+.*\b(rm|remove-item|del|erase|rd|rmdir)\b",
-        r"\bxargs\b.*\b(rm|remove-item|del|erase|rd|rmdir)\b",
+        prefix + r"find\b[^;&|]*\s-delete\b",
+        prefix + r"find\b[^;&|]*\s-exec(?:dir)?\s+[^;&|]*\b(rm|remove-item|del|erase|rd|rmdir)\b",
+        prefix + r"xargs\b[^;&|]*\b(rm|remove-item|del|erase|rd|rmdir)\b",
     ]
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
 def extract_wrapper_payloads(command):
+    normalized = compact(command)
     payloads = []
     for pattern in WRAPPER_PATTERNS:
-        match = pattern.match(command)
+        match = pattern.match(normalized)
         if not match:
             continue
-        payload = command[match.end():].strip()
+        payload = normalized[match.end():].strip()
+        for _ in range(2):
+            if len(payload) >= 2 and payload[0] in ("'", '"') and payload[-1] == payload[0]:
+                payload = payload[1:-1].strip()
+            else:
+                break
+        script_block = re.fullmatch(r"&?\s*\{(.*)\}\s*", payload, re.S)
+        if script_block:
+            payload = script_block.group(1).strip()
         if payload:
             payloads.append(payload)
     return payloads
@@ -276,15 +308,20 @@ def evaluate_command(command):
     if not isinstance(command, str) or not command.strip():
         return None
 
-    if is_search_only(command):
+    normalized = compact(command)
+
+    if is_search_only(normalized):
         return None
 
-    command_lc = norm_text(command)
-
-    for payload in extract_wrapper_payloads(command):
+    payloads = extract_wrapper_payloads(normalized)
+    for payload in payloads:
         reason = evaluate_command(payload)
         if reason:
             return reason + " Wrapped shell invocation was also inspected."
+    if payloads:
+        return None
+
+    command_lc = norm_text(normalized)
 
     if has_high_risk_system_command(command_lc):
         return "High-risk system or disk command blocked. Ask the user before retrying with a safer, explicit command."

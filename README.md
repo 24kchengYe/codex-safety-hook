@@ -2,7 +2,7 @@
 
 一个轻量、透明、跨 Windows/macOS 的 Codex `PreToolUse` 安全钩子。它在 shell 命令执行前识别高风险删除和磁盘操作，并通过 Codex 支持的 `deny` 机制把操作退回对话确认。
 
-仓库保持私有，不包含任何 Codex 会话、配置、日志、API Key、token 或 SSH 私钥。
+仓库不包含任何 Codex 会话、配置、日志、API Key、token 或 SSH 私钥。
 
 ## 保护范围
 
@@ -21,7 +21,8 @@
 - `Get-Process`、`Stop-Process`、`taskkill` 等进程管理；
 - `Format-List`、`Format-Table`、`Get-Date -Format` 等 PowerShell 正常格式化；
 - 明确的、非受保护位置的单文件删除；
-- 使用 `rg`、`grep` 等搜索危险命令文本。
+- 使用 `rg`、`grep` 等搜索危险命令文本；
+- 使用 `echo`、`printf`、`print` 等仅打印或记录危险命令文本。
 
 钩子只保护由 Codex shell 工具发起的命令，不替代系统权限、备份或终端自身的安全措施。
 
