@@ -14,6 +14,9 @@ from datetime import datetime
 
 
 HOOK_FILENAME = "destructive_command_guard.py"
+HELPER_FILENAME = "approval_prompt.py"
+HOOK_FILENAMES = (HOOK_FILENAME, HELPER_FILENAME)
+HOOK_TIMEOUT_SECONDS = 35
 
 
 def hook_command(interpreter, hook_path):
@@ -31,15 +34,18 @@ def is_guard_entry(entry):
 
 
 def install(codex_home, dry_run=False):
-    source = Path(__file__).resolve().with_name(HOOK_FILENAME)
+    source_dir = Path(__file__).resolve().parent
+    sources = {name: source_dir / name for name in HOOK_FILENAMES}
     codex_home = Path(codex_home).expanduser().resolve()
     hooks_dir = codex_home / "hooks"
     destination = hooks_dir / HOOK_FILENAME
     hooks_json = codex_home / "hooks.json"
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
-    if not source.is_file():
-        raise FileNotFoundError(f"Hook source not found: {source}")
+    for source in sources.values():
+        if not source.is_file():
+            raise FileNotFoundError(f"Hook source not found: {source}")
+        py_compile.compile(str(source), doraise=True)
 
     data = {}
     if hooks_json.exists():
@@ -55,13 +61,13 @@ def install(codex_home, dry_run=False):
 
     command = hook_command(Path(sys.executable).resolve(), destination)
     entry = {
-        "matcher": "Bash",
+        "matcher": "Bash|apply_patch",
         "hooks": [
             {
                 "type": "command",
                 "command": command,
-                "timeout": 5,
-                "statusMessage": "Checking shell command safety",
+                "timeout": HOOK_TIMEOUT_SECONDS,
+                "statusMessage": "Checking command safety and waiting for approval when needed",
             }
         ],
     }
@@ -72,13 +78,16 @@ def install(codex_home, dry_run=False):
         return
 
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        shutil.copy2(destination, destination.with_name(f"{HOOK_FILENAME}.bak-{timestamp}"))
+    for name in HOOK_FILENAMES:
+        target = hooks_dir / name
+        if target.exists():
+            shutil.copy2(target, target.with_name(f"{name}.bak-{timestamp}"))
     if hooks_json.exists():
         shutil.copy2(hooks_json, hooks_json.with_name(f"hooks.json.bak-{timestamp}"))
 
-    shutil.copy2(source, destination)
-    py_compile.compile(str(destination), doraise=True)
+    for name, source in sources.items():
+        target = hooks_dir / name
+        shutil.copy2(source, target)
 
     temporary = hooks_json.with_name("hooks.json.tmp-codex-safety-hook")
     with temporary.open("w", encoding="utf-8", newline="\n") as handle:
@@ -87,6 +96,7 @@ def install(codex_home, dry_run=False):
     os.replace(temporary, hooks_json)
 
     print(f"Installed hook: {destination}")
+    print(f"Installed approval helper: {hooks_dir / HELPER_FILENAME}")
     print(f"Updated config: {hooks_json}")
     print("Restart Codex, then review/trust the hook in /hooks if prompted.")
 

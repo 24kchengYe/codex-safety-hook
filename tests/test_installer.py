@@ -36,6 +36,12 @@ class InstallerTests(unittest.TestCase):
             guard_entries = [entry for entry in entries if installer.is_guard_entry(entry)]
             self.assertEqual(len(guard_entries), 1)
             self.assertTrue((codex_home / "hooks" / installer.HOOK_FILENAME).is_file())
+            self.assertTrue((codex_home / "hooks" / installer.HELPER_FILENAME).is_file())
+            self.assertEqual(guard_entries[0]["matcher"], "Bash|apply_patch")
+            self.assertEqual(
+                guard_entries[0]["hooks"][0]["timeout"],
+                installer.HOOK_TIMEOUT_SECONDS,
+            )
             self.assertGreaterEqual(len(list(codex_home.glob("hooks.json.bak-*"))), 1)
 
 

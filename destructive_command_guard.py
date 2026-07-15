@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Lightweight cross-platform PreToolUse guard for Codex shell commands."""
+"""Cross-platform layered PreToolUse guard with one-time approvals."""
 
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
 import sys
+
+from approval_prompt import (
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_COMMAND_DISPLAY,
+    MAX_CWD_DISPLAY,
+    request_approval_once,
+)
 
 
 HOME = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
@@ -32,6 +41,24 @@ WRAPPER_PATTERNS = [
     ),
 ]
 
+LOW = "low"
+CONFIRM = "confirm"
+HIGH = "high"
+REQUIRED_BINDING_FIELDS = ("session_id", "turn_id", "tool_use_id", "cwd")
+UNSAFE_DISPLAY_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+@dataclass(frozen=True)
+class RiskDecision:
+    level: str
+    category: str
+    reason: str
+
+
+ALLOW_DECISION = RiskDecision(LOW, "safe", "")
+
 
 def emit_deny(reason):
     print(json.dumps({
@@ -39,6 +66,16 @@ def emit_deny(reason):
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": reason,
+        }
+    }, ensure_ascii=False))
+
+
+def emit_allow(command):
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": {"command": command},
         }
     }, ensure_ascii=False))
 
@@ -81,6 +118,57 @@ def is_search_only(command):
     stripped = compact(command).lstrip()
     is_search = re.match(r"^(rg|grep|findstr|select-string)\b", stripped, re.I)
     return is_search is not None and not has_unquoted_shell_operator(stripped)
+
+
+def split_unquoted_command_clauses(command):
+    """Split independent clauses without splitting quoted search patterns.
+
+    Single pipes are intentionally not separators here: search output piped to
+    another process is no longer a standalone, display-only search.
+    """
+    clauses = []
+    start = 0
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char in ("\\", "`") and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+
+        separator_length = 0
+        if char in ";\r\n":
+            separator_length = 1
+        elif char in "&|" and index + 1 < len(command) and command[index + 1] == char:
+            separator_length = 2
+        if separator_length:
+            clauses.append(command[start:index])
+            start = index + separator_length
+            index = start
+            continue
+        index += 1
+    clauses.append(command[start:])
+    return clauses
+
+
+def without_standalone_search_clauses(command):
+    clauses = split_unquoted_command_clauses(command)
+    return " ; ".join(clause for clause in clauses if not is_search_only(clause))
 
 
 def has_delete_verb(command_lc):
@@ -129,13 +217,19 @@ def _contains_path(command_path_text, path):
 def has_protected_target(command_lc):
     path_text = command_lc.replace("\\", "/")
 
-    protected_aliases = [
+    protected_aliases = (
         "$home",
         "${home}",
         "$env:userprofile",
         "%userprofile%",
-    ]
-    if any(alias in path_text for alias in protected_aliases):
+        "$pwd",
+        "${pwd}",
+        "%cd%",
+    )
+    if any(
+        re.search(re.escape(alias) + r"(?=/|[\s\"']|$)", path_text)
+        for alias in protected_aliases
+    ):
         return True
 
     for protected_path in (HOME, CODEX_HOME, SSH_HOME):
@@ -161,6 +255,9 @@ def has_protected_target(command_lc):
         return True
 
     if re.search(r"(^|[\s\"'])~(?=/|[\s\"']|$)", path_text):
+        return True
+
+    if re.search(r"(^|[\s\"'])(?:\.|\.\.)(?=[\s\"']|$)", path_text):
         return True
 
     if re.search(r"(^|[\s\"'])[a-z]:/(?=$|[\s\"'])", path_text):
@@ -304,65 +401,235 @@ def extract_wrapper_payloads(command):
     return payloads
 
 
-def evaluate_command(command):
+def classify_shell_command(command):
     if not isinstance(command, str) or not command.strip():
-        return None
+        return ALLOW_DECISION
 
     normalized = compact(command)
 
     if is_search_only(normalized):
-        return None
+        return ALLOW_DECISION
+
+    normalized = compact(without_standalone_search_clauses(normalized))
+    if not normalized:
+        return ALLOW_DECISION
 
     payloads = extract_wrapper_payloads(normalized)
     for payload in payloads:
-        reason = evaluate_command(payload)
-        if reason:
-            return reason + " Wrapped shell invocation was also inspected."
+        decision = classify_shell_command(payload)
+        if decision.level != LOW:
+            return RiskDecision(
+                decision.level,
+                decision.category,
+                decision.reason + " Wrapped shell invocation was also inspected.",
+            )
     if payloads:
-        return None
+        return ALLOW_DECISION
 
     command_lc = norm_text(normalized)
 
+    delete_verb = has_delete_verb(command_lc)
+    file_tree_delete = has_file_tree_delete(command_lc)
+    inline_delete = has_inline_delete_api(command_lc) or has_inline_shell_exec_delete(command_lc)
+    protected_target = has_protected_target(command_lc)
+
     if has_high_risk_system_command(command_lc):
-        return "High-risk system or disk command blocked. Ask the user before retrying with a safer, explicit command."
+        return RiskDecision(
+            HIGH,
+            "system or disk destruction",
+            "Disk formatting, partitioning, or system-wipe commands are always blocked.",
+        )
+
+    if protected_target and (delete_verb or file_tree_delete or inline_delete):
+        return RiskDecision(
+            HIGH,
+            "protected-path deletion",
+            "Deletion targets a protected root, home, current directory, .codex, .ssh, or .git path.",
+        )
+
+    if inline_delete:
+        return RiskDecision(
+            HIGH,
+            "indirect code-driven deletion",
+            "Deletion hidden inside Python or Node code cannot be safely scoped for one-time approval.",
+        )
 
     if has_git_or_docker_destructive(command_lc):
-        return "Destructive git/docker cleanup blocked. Ask the user to confirm the exact cleanup scope before retrying."
+        return RiskDecision(
+            CONFIRM,
+            "destructive git or Docker cleanup",
+            "The operation may discard uncommitted work, images, containers, or volumes.",
+        )
 
-    if has_inline_delete_api(command_lc):
-        return "Inline deletion API blocked. Ask the user before running code that deletes files or directories."
-
-    if has_inline_shell_exec_delete(command_lc):
-        return "Inline shell execution that deletes files or directories is blocked."
-
-    if has_file_tree_delete(command_lc):
-        return "File tree deletion helpers like find/xargs are blocked when they delete files or directories."
-
-    if has_delete_verb(command_lc) and has_protected_target(command_lc):
-        return "Deletion targeting a protected path is blocked. Protected paths include home, system roots, .codex, .ssh, and .git."
+    if file_tree_delete:
+        return RiskDecision(
+            CONFIRM,
+            "file-tree deletion",
+            "find/xargs can delete many matched files in one operation.",
+        )
 
     if has_recursive_delete(command_lc):
-        return "Recursive directory deletion is blocked. Ask the user to confirm the exact directory and safer cleanup plan."
+        return RiskDecision(
+            CONFIRM,
+            "recursive deletion",
+            "Recursive deletion can remove an entire directory tree.",
+        )
 
     if has_directory_delete_verb(command_lc):
-        return "Directory deletion is blocked. Ask the user to confirm the exact directory before retrying."
+        return RiskDecision(
+            CONFIRM,
+            "directory deletion",
+            "The operation removes a directory rather than a single file.",
+        )
 
     if has_wildcard_delete(command_lc):
-        return "Wildcard or batch deletion is blocked. Ask the user to confirm the matched files before retrying."
+        return RiskDecision(
+            CONFIRM,
+            "wildcard or batch deletion",
+            "The exact matched files are not visible before execution.",
+        )
 
-    return None
+    if delete_verb:
+        return RiskDecision(
+            CONFIRM,
+            "single-file deletion",
+            "Deleting even one explicit file requires one-time user approval.",
+        )
+
+    return ALLOW_DECISION
+
+
+def classify_patch(command):
+    if not isinstance(command, str) or not command.strip():
+        return ALLOW_DECISION
+    deleted_paths = [
+        match.strip()
+        for match in re.findall(r"^\*\*\* Delete File:\s*(.+?)\s*$", command, re.M)
+    ]
+    if not deleted_paths:
+        return ALLOW_DECISION
+    if any(has_protected_target(norm_text(path)) for path in deleted_paths):
+        return RiskDecision(
+            HIGH,
+            "protected-file deletion",
+            "The patch deletes a file under a protected root, home, .codex, .ssh, or .git path.",
+        )
+    count = len(deleted_paths)
+    return RiskDecision(
+        CONFIRM,
+        "patch file deletion",
+        f"The patch deletes {count} explicit file{'s' if count != 1 else ''}.",
+    )
+
+
+def classify_tool_call(tool_name, command):
+    if str(tool_name or "").lower() == "apply_patch":
+        return classify_patch(command)
+    return classify_shell_command(command)
+
+
+def evaluate_command(command):
+    """Backward-compatible helper: return a reason for non-low-risk commands."""
+    decision = classify_shell_command(command)
+    if decision.level == LOW:
+        return None
+    return decision.reason
+
+
+def approval_fingerprint(payload, command):
+    binding = {
+        "command": str(command),
+        "cwd": str(payload.get("cwd") or ""),
+        "session_id": str(payload.get("session_id") or ""),
+        "turn_id": str(payload.get("turn_id") or ""),
+        "tool_name": str(payload.get("tool_name") or ""),
+        "tool_use_id": str(payload.get("tool_use_id") or ""),
+    }
+    serialized = json.dumps(binding, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+
+
+def has_unsafe_display_characters(value):
+    for char in str(value):
+        if char in UNSAFE_DISPLAY_CHARS:
+            return True
+        if ord(char) < 32 and char not in "\t\r\n":
+            return True
+    return False
+
+
+def build_approval_request(payload, command, decision):
+    if any(
+        not isinstance(payload.get(field), str) or not payload[field]
+        for field in REQUIRED_BINDING_FIELDS
+    ):
+        return None
+    if len(str(command)) > MAX_COMMAND_DISPLAY or len(str(payload["cwd"])) > MAX_CWD_DISPLAY:
+        return None
+    if has_unsafe_display_characters(command) or has_unsafe_display_characters(payload["cwd"]):
+        return None
+    return {
+        "command": command,
+        "cwd": payload["cwd"],
+        "session_id": payload["session_id"],
+        "turn_id": payload["turn_id"],
+        "tool_name": payload.get("tool_name") or "Bash",
+        "tool_use_id": payload["tool_use_id"],
+        "category": decision.category,
+        "reason": decision.reason,
+        "fingerprint": approval_fingerprint(payload, command),
+    }
 
 
 def main():
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except Exception:
+        emit_deny("Safety hook blocked the tool call because its JSON input could not be parsed.")
         return 0
 
-    command = payload.get("tool_input", {}).get("command", "")
-    reason = evaluate_command(command)
-    if reason:
-        emit_deny(reason)
+    if not isinstance(payload, dict):
+        emit_deny("Safety hook blocked the tool call because its input was not a JSON object.")
+        return 0
+
+    tool_input = payload.get("tool_input", {})
+    if not isinstance(tool_input, dict) or not isinstance(tool_input.get("command"), str):
+        emit_deny("Safety hook blocked the tool call because tool_input.command was missing or invalid.")
+        return 0
+    command = tool_input["command"]
+    tool_name = payload.get("tool_name")
+    if not isinstance(tool_name, str) or tool_name.lower() not in ("bash", "apply_patch"):
+        emit_deny("Safety hook blocked an unexpected tool type rather than failing open.")
+        return 0
+    try:
+        decision = classify_tool_call(tool_name, command)
+    except Exception:
+        emit_deny("Safety hook classification failed; the tool call was denied by default.")
+        return 0
+
+    if decision.level == HIGH:
+        emit_deny("High-risk operation blocked: " + decision.reason)
+        return 0
+
+    if decision.level == CONFIRM:
+        request = build_approval_request(payload, command, decision)
+        if request is None:
+            emit_deny(
+                "One-time approval unavailable because binding fields are missing or the exact "
+                "input is too long to display safely. Split the operation into a smaller command."
+            )
+            return 0
+        try:
+            approved = request_approval_once(request, DEFAULT_TIMEOUT_SECONDS)
+        except Exception:
+            approved = False
+        if approved:
+            emit_allow(command)
+        else:
+            emit_deny(
+                "One-time approval was denied, timed out, or the native UI was unavailable. "
+                + decision.reason
+            )
     return 0
 
 
