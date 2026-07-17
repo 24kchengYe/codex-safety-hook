@@ -30,9 +30,9 @@ class GuardTests(unittest.TestCase):
 
     def test_risk_levels(self):
         self.assert_level("Get-Process -Name Codex", guard.LOW)
-        self.assert_level("rm /tmp/one-known-file.txt", guard.CONFIRM)
-        self.assert_level("sudo rm -rf /tmp/example", guard.CONFIRM)
-        self.assert_level("find /tmp/example -type f -delete", guard.CONFIRM)
+        self.assert_level("rm /tmp/one-known-file.txt", guard.LOW)
+        self.assert_level("sudo rm -rf /tmp/example", guard.LOW)
+        self.assert_level("find /tmp/example -type f -delete", guard.LOW)
         self.assert_level("find . -type f -delete", guard.HIGH)
         self.assert_level("git reset --hard HEAD~1", guard.CONFIRM)
         self.assert_level("format C:", guard.HIGH)
@@ -49,7 +49,7 @@ class GuardTests(unittest.TestCase):
         self.assert_allowed(
             'rg -n "format-volume|mkfs|diskutil" README.md; git diff --stat'
         )
-        self.assert_denied('rg -n "needle" README.md; sudo rm -rf /tmp/example')
+        self.assert_denied('rg -n "needle" README.md; sudo rm -rf build-output')
         self.assert_level('rg -n "format" README.md; format C:', guard.HIGH)
 
     def test_mac_home_and_system_paths_are_protected(self):
@@ -60,7 +60,26 @@ class GuardTests(unittest.TestCase):
             self.assert_level("find /Users/alice/Documents -delete", guard.HIGH)
             self.assert_denied("rm ~/.codex/config.toml")
             self.assert_denied("rm /etc/hosts")
-            self.assert_level("rm /tmp/one-known-file.txt", guard.CONFIRM)
+            self.assert_level("rm /tmp/one-known-file.txt", guard.LOW)
+
+    def test_explicit_tmp_child_deletion_is_allowed(self):
+        self.assert_allowed("rm /tmp/one-known-file.txt")
+        self.assert_allowed("rm -f /tmp/one-known-file.txt")
+        self.assert_allowed("rm -rf /tmp/codex-build-output")
+        self.assert_allowed("sudo rm -rf /tmp/codex-build-output")
+        self.assert_allowed("FOO=1 rm -rf /tmp/codex-build-output")
+        self.assert_allowed('bash -lc "rm -rf /tmp/codex-build-output"')
+        self.assert_allowed("find /tmp/codex-build-output -type f -delete")
+        self.assert_allowed("find /tmp/codex-build-output -type f -exec rm -f {} +")
+
+    def test_tmp_root_wildcards_and_ambiguous_targets_still_need_approval(self):
+        self.assert_level("rm -rf /tmp", guard.CONFIRM)
+        self.assert_level("rm -rf /tmp/", guard.CONFIRM)
+        self.assert_level("rm -rf /tmp/*", guard.CONFIRM)
+        self.assert_level("rm -rf /tmp/../tmp/codex-build-output", guard.CONFIRM)
+        self.assert_level("find /tmp -type f -delete", guard.CONFIRM)
+        self.assert_level("find /tmp/* -type f -delete", guard.CONFIRM)
+        self.assert_level("xargs rm -rf /tmp/codex-build-output", guard.CONFIRM)
 
     def test_protected_aliases_require_path_boundaries(self):
         self.assertFalse(guard.has_protected_target("/tmp/$pwd.txt"))
@@ -104,14 +123,14 @@ class GuardTests(unittest.TestCase):
         self.assert_allowed("echo find . -delete")
 
     def test_recursive_directory_and_inline_deletion_are_denied(self):
-        self.assert_denied("sudo rm -rf /tmp/example")
+        self.assert_denied("sudo rm -rf build-output")
         self.assert_denied("rmdir empty-directory")
         self.assert_denied("python3 -c \"import shutil; shutil.rmtree('/tmp/example')\"")
         self.assert_denied("node -e \"require('fs').rmSync('/tmp/example', {recursive:true})\"")
-        self.assert_denied("bash -lc \"rm -rf /tmp/example\"")
-        self.assert_denied("sudo bash -lc \"rm -rf /tmp/example\"")
-        self.assert_denied("FOO=1 bash -lc \"rm -rf /tmp/example\"")
-        self.assert_denied("sh -c 'rm -rf /tmp/example'")
+        self.assert_denied("bash -lc \"rm -rf build-output\"")
+        self.assert_denied("sudo bash -lc \"rm -rf build-output\"")
+        self.assert_denied("FOO=1 bash -lc \"rm -rf build-output\"")
+        self.assert_denied("sh -c 'rm -rf build-output'")
         self.assert_denied("python3 -c \"import os; os.system('rm -rf /tmp/example')\"")
         self.assert_denied("python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '/tmp/example'])\"")
         self.assert_denied("node -e \"require('child_process').spawn('rm', ['-rf', '/tmp/example'])\"")
@@ -140,12 +159,12 @@ class GuardTests(unittest.TestCase):
             "tool_name": "Bash",
             "cwd": "/tmp/project",
         }
-        first = guard.approval_fingerprint(payload, "rm /tmp/file.txt")
-        self.assertEqual(first, guard.approval_fingerprint(payload, "rm /tmp/file.txt"))
+        first = guard.approval_fingerprint(payload, "rm local-file.txt")
+        self.assertEqual(first, guard.approval_fingerprint(payload, "rm local-file.txt"))
         self.assertNotEqual(first, guard.approval_fingerprint(payload, "rm /tmp/other.txt"))
-        self.assertNotEqual(first, guard.approval_fingerprint(payload, "rm  /tmp/file.txt"))
+        self.assertNotEqual(first, guard.approval_fingerprint(payload, "rm  local-file.txt"))
         changed = dict(payload, tool_use_id="tool-2")
-        self.assertNotEqual(first, guard.approval_fingerprint(changed, "rm /tmp/file.txt"))
+        self.assertNotEqual(first, guard.approval_fingerprint(changed, "rm local-file.txt"))
 
     def _run_main(self, payload, approval=None):
         output = io.StringIO()
@@ -163,7 +182,7 @@ class GuardTests(unittest.TestCase):
         return result, json.loads(output.getvalue())
 
     def test_medium_risk_can_be_allowed_once_with_identical_input(self):
-        command = "rm /tmp/file.txt"
+        command = "rm local-file.txt"
         payload = {
             "session_id": "session-1",
             "turn_id": "turn-1",
@@ -184,7 +203,7 @@ class GuardTests(unittest.TestCase):
     def test_medium_risk_fails_closed_without_binding_or_approval(self):
         payload = {
             "tool_name": "Bash",
-            "tool_input": {"command": "rm /tmp/file.txt"},
+            "tool_input": {"command": "rm local-file.txt"},
         }
         _, output, prompt = self._run_main(payload, approval=True)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
@@ -201,7 +220,7 @@ class GuardTests(unittest.TestCase):
         prompt.assert_called_once()
 
     def test_oversized_medium_risk_input_fails_closed(self):
-        command = "rm /tmp/file.txt # " + ("x" * guard.MAX_COMMAND_DISPLAY)
+        command = "rm local-file.txt # " + ("x" * guard.MAX_COMMAND_DISPLAY)
         payload = {
             "session_id": "session-1",
             "turn_id": "turn-1",

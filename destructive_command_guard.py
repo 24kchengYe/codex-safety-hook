@@ -48,6 +48,7 @@ REQUIRED_BINDING_FIELDS = ("session_id", "turn_id", "tool_use_id", "cwd")
 UNSAFE_DISPLAY_CHARS = frozenset(
     "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 )
+TMP_ROOTS = ("/tmp",)
 
 
 @dataclass(frozen=True)
@@ -380,6 +381,63 @@ def has_file_tree_delete(command_lc):
     return any(re.search(pattern, command_lc, re.I) for pattern in patterns)
 
 
+def is_explicit_tmp_child_path(value):
+    path = str(value or "").strip().strip("\"'").replace("\\", "/").rstrip("/")
+    if not path or re.search(r"[*?\[\]{}]", path):
+        return False
+    for root in TMP_ROOTS:
+        if path == root:
+            return False
+        if not path.startswith(root + "/"):
+            continue
+        remainder = path[len(root) + 1:]
+        if not remainder:
+            return False
+        parts = [part for part in remainder.split("/") if part]
+        if not parts or any(part in (".", "..") for part in parts):
+            return False
+        return True
+    return False
+
+
+def shell_tokens(command):
+    try:
+        import shlex
+        return shlex.split(command, posix=True)
+    except Exception:
+        return []
+
+
+def is_safe_tmp_delete(command):
+    tokens = shell_tokens(compact(command))
+    if not tokens:
+        return False
+
+    executable = tokens[0].lower()
+    if executable in ("sudo", "command", "nohup"):
+        return is_safe_tmp_delete(" ".join(tokens[1:]))
+
+    if "=" in executable and not executable.startswith(("/", "./", "../")):
+        for index, token in enumerate(tokens):
+            if "=" not in token:
+                return is_safe_tmp_delete(" ".join(tokens[index:]))
+        return False
+
+    if executable in ("rm", "rmdir", "rd"):
+        targets = [token for token in tokens[1:] if not token.startswith("-")]
+        return bool(targets) and all(is_explicit_tmp_child_path(token) for token in targets)
+
+    if executable == "find" and any(token in ("-delete", "-exec", "-execdir") for token in tokens):
+        roots = []
+        for token in tokens[1:]:
+            if token.startswith("-"):
+                break
+            roots.append(token)
+        return bool(roots) and all(is_explicit_tmp_child_path(token) for token in roots)
+
+    return False
+
+
 def extract_wrapper_payloads(command):
     normalized = compact(command)
     payloads = []
@@ -453,6 +511,9 @@ def classify_shell_command(command):
             "indirect code-driven deletion",
             "Deletion hidden inside Python or Node code cannot be safely scoped for one-time approval.",
         )
+
+    if (delete_verb or file_tree_delete) and is_safe_tmp_delete(normalized):
+        return ALLOW_DECISION
 
     if has_git_or_docker_destructive(command_lc):
         return RiskDecision(
