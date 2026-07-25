@@ -644,7 +644,11 @@ def build_approval_request(payload, command, decision):
 
 def main():
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
+        input_stream = getattr(sys.stdin, "buffer", sys.stdin)
+        raw_input = input_stream.read()
+        if isinstance(raw_input, bytes):
+            raw_input = raw_input.decode("utf-8-sig")
+        payload = json.loads(raw_input or "{}")
     except Exception:
         emit_deny("Safety hook blocked the tool call because its JSON input could not be parsed.")
         return 0

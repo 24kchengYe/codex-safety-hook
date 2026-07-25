@@ -289,6 +289,28 @@ class GuardTests(unittest.TestCase):
         }))
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_utf8_stdin_preserves_non_ascii_windows_paths(self):
+        project = "\u5de5\u5177\u5f00\u53d1"
+        corpus = "\u7f51\u7edc\u5c0f\u8bf4\u722c\u53d6"
+        payload = {
+            "session_id": "session-1",
+            "turn_id": "turn-1",
+            "tool_use_id": "tool-1",
+            "tool_name": "Bash",
+            "cwd": f"D:\\pythonPycharms\\{project}\\063{corpus}",
+            "tool_input": {
+                "command": f"rg -n test D:\\pythonPycharms\\{project}\\063{corpus}\\reader"
+            },
+        }
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        binary_stdin = type("BinaryStdin", (), {"buffer": io.BytesIO(encoded)})()
+        output = io.StringIO()
+        with patch.object(guard.sys, "stdin", binary_stdin), \
+             patch.object(guard.sys, "stdout", output):
+            result = guard.main()
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), "")
+
     def test_classification_exception_fails_closed(self):
         payload = {
             "tool_name": "Bash",
