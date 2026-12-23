@@ -512,8 +512,7 @@ def classify_shell_command(command):
             "Deletion hidden inside Python or Node code cannot be safely scoped for one-time approval.",
         )
 
-    if (delete_verb or file_tree_delete) and is_safe_tmp_delete(normalized):
-        return ALLOW_DECISION
+    # User policy includes temporary files. Apply ordinary deletion checks here too.
 
     if has_git_or_docker_destructive(command_lc):
         return RiskDecision(

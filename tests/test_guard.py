@@ -30,9 +30,9 @@ class GuardTests(unittest.TestCase):
 
     def test_risk_levels(self):
         self.assert_level("Get-Process -Name Codex", guard.LOW)
-        self.assert_level("rm /tmp/one-known-file.txt", guard.LOW)
-        self.assert_level("sudo rm -rf /tmp/example", guard.LOW)
-        self.assert_level("find /tmp/example -type f -delete", guard.LOW)
+        self.assert_level("rm /tmp/one-known-file.txt", guard.CONFIRM)
+        self.assert_level("sudo rm -rf /tmp/example", guard.CONFIRM)
+        self.assert_level("find /tmp/example -type f -delete", guard.CONFIRM)
         self.assert_level("find . -type f -delete", guard.HIGH)
         self.assert_level("git reset --hard HEAD~1", guard.CONFIRM)
         self.assert_level("format C:", guard.HIGH)
@@ -60,17 +60,17 @@ class GuardTests(unittest.TestCase):
             self.assert_level("find /Users/alice/Documents -delete", guard.HIGH)
             self.assert_denied("rm ~/.codex/config.toml")
             self.assert_denied("rm /etc/hosts")
-            self.assert_level("rm /tmp/one-known-file.txt", guard.LOW)
+            self.assert_level("rm /tmp/one-known-file.txt", guard.CONFIRM)
 
-    def test_explicit_tmp_child_deletion_is_allowed(self):
-        self.assert_allowed("rm /tmp/one-known-file.txt")
-        self.assert_allowed("rm -f /tmp/one-known-file.txt")
-        self.assert_allowed("rm -rf /tmp/codex-build-output")
-        self.assert_allowed("sudo rm -rf /tmp/codex-build-output")
-        self.assert_allowed("FOO=1 rm -rf /tmp/codex-build-output")
-        self.assert_allowed('bash -lc "rm -rf /tmp/codex-build-output"')
-        self.assert_allowed("find /tmp/codex-build-output -type f -delete")
-        self.assert_allowed("find /tmp/codex-build-output -type f -exec rm -f {} +")
+    def test_explicit_tmp_child_deletion_requires_confirmation(self):
+        self.assert_level("rm /tmp/one-known-file.txt", guard.CONFIRM)
+        self.assert_level("rm -f /tmp/one-known-file.txt", guard.CONFIRM)
+        self.assert_level("rm -rf /tmp/codex-build-output", guard.CONFIRM)
+        self.assert_level("sudo rm -rf /tmp/codex-build-output", guard.CONFIRM)
+        self.assert_level("FOO=1 rm -rf /tmp/codex-build-output", guard.CONFIRM)
+        self.assert_level('bash -lc "rm -rf /tmp/codex-build-output"', guard.CONFIRM)
+        self.assert_level("find /tmp/codex-build-output -type f -delete", guard.CONFIRM)
+        self.assert_level("find /tmp/codex-build-output -type f -exec rm -f {} +", guard.CONFIRM)
 
     def test_tmp_root_wildcards_and_ambiguous_targets_still_need_approval(self):
         self.assert_level("rm -rf /tmp", guard.CONFIRM)

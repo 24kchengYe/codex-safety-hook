@@ -25,7 +25,7 @@ flowchart TD
 
 | 层级 | 行为 | 典型操作 |
 |---|---|---|
-| 低风险 | 直接放行 | 查询、格式化输出、普通进程管理、非删除型补丁，明确 `/tmp` 子路径清理 |
+| 低风险 | 直接放行 | 查询、格式化输出、普通进程管理、非删除型补丁 |
 | 中风险 | 原生弹窗确认一次 | 单文件、目录、递归、通配符删除，`find/xargs` 删除，破坏性 Git/Docker 清理，删除文件的补丁 |
 | 高风险 | 直接拒绝，不提供弹窗绕过 | 用户目录/根目录/当前目录/`.codex`/`.ssh`/`.git` 删除，磁盘格式化与分区，Python/Node 间接删除 |
 
@@ -74,9 +74,9 @@ Windows 使用置顶原生 Yes/No 对话框；macOS 使用系统 `osascript` 对
 - `Format-List`、`Format-Table`、`Get-Date -Format` 等 PowerShell 正常格式化；
 - 使用 `rg`、`grep` 等搜索危险命令文本；
 - 使用 `echo`、`printf`、`print` 等仅打印或记录危险命令文本。
-- 明确 `/tmp` 子路径的清理，例如 `rm /tmp/file`、`rm -rf /tmp/codex-build`、`find /tmp/codex-build -delete`。
 
-`/tmp` 例外只适用于明确子路径；`rm -rf /tmp`、`rm -rf /tmp/*`、`find /tmp -delete`、`xargs rm ...` 这类清空或目标不可见的删除仍然需要一次性确认。
+
+删除确认同样适用于 `/tmp` 中的临时文件。即使明确指定单个文件也需要确认。受保护路径和其他高风险命令继续按高风险规则拒绝。
 
 钩子目前匹配 Codex 的 `Bash` 和 `apply_patch` 工具。按照 [Codex Hooks 官方说明](https://learn.chatgpt.com/docs/hooks#pretooluse)，`PreToolUse` 是防误操作护栏而不是完整安全边界：并非所有 shell 执行路径都能被拦截，也无法防范已被授权控制桌面的自动化，更不替代系统权限、备份或终端自身的安全措施。
 
